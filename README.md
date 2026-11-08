@@ -166,6 +166,16 @@ Each path can be overridden if you need a different layout:
 | `VOICE_WARNED_USERS_FILE` | `/app/data/voice_warned_users.json` |
 | `VRC_LINKS_DB_FILE` | `/app/data/vrc_links.json` |
 
+## Running without Docker
+
+Python is managed with [uv](https://docs.astral.sh/uv/) (`pyproject.toml` + `uv.lock`, Python 3.14). Set the variables from [Configuration](#configuration) in your shell, point the `*_FILE` paths above at somewhere writable, then:
+
+```bash
+uv run bot.py
+```
+
+uv creates `.venv` and installs the locked dependencies on first run. Use `uv add` / `uv remove` to change dependencies and commit the updated `uv.lock`; the Docker image installs from the same lockfile.
+
 ## Required bot permissions
 
 - Read Messages / View Channels

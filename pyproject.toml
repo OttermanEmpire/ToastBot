@@ -1,0 +1,10 @@
+[project]
+name = "vrcgangmediabot"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "aiohttp>=3.14.5",
+    "discord-py>=2.7.1",
+    "openai>=3.46.0",
+    "pyotp>=2.10.0",
+]

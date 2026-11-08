@@ -8,7 +8,7 @@ A single-process Discord bot (discord.py) for one server, deployed via Docker Co
 
 ## Commands
 
-There is no test suite, linter, or `requirements.txt` — dependencies are installed by the `pip install -U discord.py openai` line in the `Dockerfile`.
+There is no test suite or linter. Dependencies are managed with uv (`pyproject.toml` + `uv.lock`); the `Dockerfile` installs them with `uv sync --locked`. Use `uv add` / `uv remove` to change them.
 
 ```bash
 # Run
@@ -19,12 +19,12 @@ docker compose logs -f
 python -m py_compile bot.py activity.py describe.py
 
 # Import smoke test — catches bad command decorators, duplicate command names,
-# and import-time config errors. Needs discord.py + openai in the environment.
+# and import-time config errors. uv installs the dependencies on first run.
 DISCORD_TOKEN=x OPENAI_API_KEY=x MONITORED_GUILDS='{"1":[2]}' \
-  python -c "import bot; print(sorted(c.name for c in bot.client.tree.get_commands()))"
+  uv run python -c "import bot; print(sorted(c.name for c in bot.client.tree.get_commands()))"
 
 # Image titling in isolation
-OPENAI_API_KEY=... python describe.py <image_url_or_path>
+OPENAI_API_KEY=... uv run describe.py <image_url_or_path>
 ```
 
 For behavioural checks, stub `discord.Message` / `discord.Member` with `types.SimpleNamespace` and call the `activity.handle_*` coroutines directly under `asyncio.run` — they take plain objects and need no gateway connection. Point `ACTIVITY_DB_FILE` at a temp path first.
