@@ -581,8 +581,8 @@ async def on_raw_reaction_add(payload):
         for attachment in message.attachments:
             if attachment.content_type and attachment.content_type.startswith("image/"):
                 try:
-                    image_title = await asyncio.to_thread(get_image_title, attachment.url)
-                    thread_name = f"{image_title} ({message.id})"
+                    title = await asyncio.to_thread(get_image_title, attachment.url)
+                    thread_name = title[:100] or None  # Discord's limit is 100 characters
                 except Exception as e:
                     print(f"Failed to generate image title: {e}")
                 break

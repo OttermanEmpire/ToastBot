@@ -779,12 +779,20 @@ class Threads(TestCase):
 
     async def test_thread_gets_image_title(self):
         self.assertEqual(await self.react(), 1)
-        self.assertEqual(self.thread_name(), "Nice Dog (3)")
+        self.assertEqual(self.thread_name(), "Nice Dog")
         self.message.clear_reaction.assert_awaited_once_with("🧵")
         self.assertIn(3, bot._threads_awaiting_reply)
 
     async def test_title_failure_falls_back_to_author(self):
         self.title.side_effect = RuntimeError("no credits")
+        await self.react()
+        self.assertEqual(self.thread_name(), "user1 (3)")
+
+    async def test_unusable_titles(self):
+        self.title.return_value = "x" * 150
+        await self.react()
+        self.assertEqual(self.thread_name(), "x" * 100)
+        self.title.return_value = ""
         await self.react()
         self.assertEqual(self.thread_name(), "user1 (3)")
 
