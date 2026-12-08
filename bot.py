@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 import asyncio
+import traceback
 import activity
 import vrchat
 from describe import get_image_title
@@ -55,7 +56,7 @@ class RoleManagerBot(discord.Client):
 
 client = RoleManagerBot()
 activity.setup(client)
-vrchat.setup(client)
+vrchat.setup(client, MONITORED_GUILDS)
 
 url_pattern = re.compile(
     r"http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+"
@@ -95,11 +96,7 @@ def load_booster_roles() -> dict:
 
 
 def save_booster_roles(mapping: dict):
-    directory = os.path.dirname(BOOSTER_ROLES_FILE)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    with open(BOOSTER_ROLES_FILE, "w") as f:
-        json.dump({str(k): str(v) for k, v in mapping.items()}, f)
+    activity.save_json(BOOSTER_ROLES_FILE, {str(k): str(v) for k, v in mapping.items()})
 
 
 # ---------------------------------------------------------------------------
@@ -122,16 +119,20 @@ def load_warned_users() -> set[int]:
 
 
 def save_warned_users(warned: set[int]):
-    directory = os.path.dirname(VOICE_WARNED_USERS_FILE)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    with open(VOICE_WARNED_USERS_FILE, "w") as f:
-        json.dump(list(warned), f)
+    activity.save_json(VOICE_WARNED_USERS_FILE, list(warned))
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def has_media(message: discord.Message) -> bool:
+    """True if the message, or a message it forwards, has an attachment or URL."""
+    return any(
+        m.attachments or url_pattern.search(m.content)
+        for m in (message, *message.message_snapshots)
+    )
+
 
 def parse_color(color_str: str) -> Optional[discord.Color]:
     color_str = color_str.strip().lstrip("#")
@@ -328,8 +329,8 @@ async def _run_booster_role_reconciliation():
                     await role.edit(hoist=True, reason="Booster roles should display separately (reconciliation)")
                     rehoisted += 1
                     print(f"[reconcile] Re-hoisted booster role {role.name}")
-                except discord.errors.Forbidden:
-                    print(f"[reconcile] Failed to hoist booster role {role.name}")
+                except discord.HTTPException as e:
+                    print(f"[reconcile] Failed to hoist booster role {role.name}: {e}")
 
             member = guild.get_member(user_id)
             if member is None or role not in member.roles:
@@ -339,8 +340,8 @@ async def _run_booster_role_reconciliation():
                     await member.remove_roles(role, reason="No longer boosting (reconciliation)")
                     removed += 1
                     print(f"[reconcile] Removed booster role from {member.display_name} — no longer boosting")
-                except discord.errors.Forbidden:
-                    print(f"[reconcile] Failed to remove booster role from {member.display_name}")
+                except discord.HTTPException as e:
+                    print(f"[reconcile] Failed to remove booster role from {member.display_name}: {e}")
 
     print(f"[reconcile] Done — {removed} role(s) removed, {rehoisted} role(s) re-hoisted")
 
@@ -396,7 +397,7 @@ async def on_ready():
 @client.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     # Member stopped boosting — remove the role but keep it saved for later
-    if before.premium_since is not None and after.premium_since is None:
+    if member_is_booster(before) and not member_is_booster(after):
         booster_roles = load_booster_roles()
         role_id = booster_roles.get(after.id)
         if role_id:
@@ -416,8 +417,10 @@ async def on_member_ban(guild: discord.Guild, user: discord.User):
 
 @client.event
 async def on_member_remove(member: discord.Member):
-    await activity.handle_member_remove(member)
-    await vrchat.handle_member_remove(member)
+    try:
+        await activity.handle_member_remove(member)
+    finally:
+        await vrchat.handle_member_remove(member)
 
 
 @client.event
@@ -480,10 +483,7 @@ async def on_message(message):
         message.guild.id in MONITORED_GUILDS
         and message.channel.id in MONITORED_GUILDS[message.guild.id]
     ):
-        has_media = len(message.attachments) > 0
-        has_url = bool(url_pattern.search(message.content))
-
-        if not (has_media or has_url):
+        if not has_media(message):
             await message.delete()
             try:
                 await message.channel.send(
@@ -501,17 +501,14 @@ async def on_message(message):
 
 @client.event
 async def on_message_edit(before, after):
-    if after.author == client.user:
+    if after.guild is None or after.author == client.user:
         return
 
     if (
         after.guild.id in MONITORED_GUILDS
         and after.channel.id in MONITORED_GUILDS[after.guild.id]
     ):
-        has_media = len(after.attachments) > 0
-        has_url = bool(url_pattern.search(after.content))
-
-        if not (has_media or has_url):
+        if not has_media(after):
             await after.delete()
             try:
                 await after.channel.send(
@@ -575,13 +572,16 @@ async def on_raw_reaction_add(payload):
     except (discord.errors.NotFound, discord.errors.Forbidden):
         return
 
+    if message.thread:
+        return
+
     thread_name = None
 
     if message.attachments:
         for attachment in message.attachments:
             if attachment.content_type and attachment.content_type.startswith("image/"):
                 try:
-                    image_title = get_image_title(attachment.url)
+                    image_title = await asyncio.to_thread(get_image_title, attachment.url)
                     thread_name = f"{image_title} ({message.id})"
                 except Exception as e:
                     print(f"Failed to generate image title: {e}")
@@ -590,11 +590,17 @@ async def on_raw_reaction_add(payload):
     if thread_name is None:
         thread_name = f"{message.author.display_name} ({message.id})"
 
-    thread = await message.create_thread(name=thread_name, auto_archive_duration=60)
-    await message.clear_reaction("🧵")
-
+    try:
+        thread = await message.create_thread(name=thread_name, auto_archive_duration=60)
+    except discord.HTTPException as e:
+        if e.code == 160004:  # a simultaneous reaction created the thread first
+            return
+        raise
+    # Watch for replies before anything else is awaited, or a quick one is missed.
     _threads_awaiting_reply.add(thread.id)
     asyncio.create_task(_delete_thread_if_no_reply(thread, message))
+
+    await message.clear_reaction("🧵")
 
 
 async def _delete_thread_if_no_reply(thread: discord.Thread, message: discord.Message):
@@ -622,7 +628,8 @@ async def _delete_thread_if_no_reply(thread: discord.Thread, message: discord.Me
 
 @client.event
 async def on_error(event, *args, **kwargs):
-    print(f"Error in {event}:", exc_info=True)
+    print(f"Error in {event}:")
+    traceback.print_exc()
 
 
 # ---------------------------------------------------------------------------
@@ -722,44 +729,25 @@ async def set_role(
     existing_role_id = booster_roles.get(target.id)
     created = False
 
-    if existing_role_id:
-        role = guild.get_role(existing_role_id)
-        if role:
-            final_name = name if name is not None else role.name
-            final_color = color_parsed if color_parsed is not None else role.color
-            if name is not None or color is not None:
-                try:
-                    await discord_retry(role.edit, name=final_name, color=final_color, hoist=True, label="/role edit")
-                except discord.errors.Forbidden:
-                    await interaction.followup.send("I don't have permission to edit that role.", ephemeral=True)
-                    return
-                except discord.HTTPException as e:
-                    await interaction.followup.send(f"Failed to edit role: {e}", ephemeral=True)
-                    return
-        else:
-            # Role was deleted externally — need both fields to recreate
-            if name is None or color is None:
-                await interaction.followup.send(
-                    "Your previous role no longer exists. Please provide both a name and colour to create a new one.",
-                    ephemeral=True,
-                )
-                return
+    role = guild.get_role(existing_role_id) if existing_role_id else None
+
+    if role:
+        final_name = name if name is not None else role.name
+        final_color = color_parsed if color_parsed is not None else role.color
+        if name is not None or color is not None:
             try:
-                role = await discord_retry(guild.create_role, name=name, color=color_parsed, hoist=True, label="/role create")
+                await discord_retry(role.edit, name=final_name, color=final_color, hoist=True, label="/role edit")
             except discord.errors.Forbidden:
-                await interaction.followup.send("I don't have permission to create roles.", ephemeral=True)
+                await interaction.followup.send("I don't have permission to edit that role.", ephemeral=True)
                 return
             except discord.HTTPException as e:
-                await interaction.followup.send(f"Failed to create role: {e}", ephemeral=True)
+                await interaction.followup.send(f"Failed to edit role: {e}", ephemeral=True)
                 return
-            booster_roles[target.id] = role.id
-            save_booster_roles(booster_roles)
-            created = True
     else:
         if name is None or color is None:
+            problem = "Your previous role no longer exists" if existing_role_id else "You don't have a custom role yet"
             await interaction.followup.send(
-                "You don't have a custom role yet. Please provide both a name and colour.",
-                ephemeral=True,
+                f"{problem}. Please provide both a name and colour to create one.", ephemeral=True
             )
             return
         try:
@@ -770,6 +758,7 @@ async def set_role(
         except discord.HTTPException as e:
             await interaction.followup.send(f"Failed to create role: {e}", ephemeral=True)
             return
+        booster_roles = load_booster_roles()  # may have changed while we awaited
         booster_roles[target.id] = role.id
         save_booster_roles(booster_roles)
         created = True
@@ -820,6 +809,14 @@ async def import_role(
         )
         return
 
+    # Same rule Discord applies: you can't hand out a role at or above your own.
+    caller = interaction.user
+    if not role.is_assignable() or (role >= caller.top_role and caller.id != interaction.guild.owner_id):
+        await interaction.followup.send(
+            "That role can't be imported. It must be below both your highest role and mine.", ephemeral=True
+        )
+        return
+
     booster_roles = load_booster_roles()
     existing_role_id = booster_roles.get(user.id)
 
@@ -833,15 +830,6 @@ async def import_role(
         )
         return
 
-    booster_roles[user.id] = role.id
-    save_booster_roles(booster_roles)
-
-    if not role.hoist:
-        try:
-            await discord_retry(role.edit, hoist=True, label="/importrole hoist")
-        except discord.errors.Forbidden:
-            print(f"Failed to hoist imported role {role.name}")
-
     if role not in user.roles:
         try:
             await discord_retry(user.add_roles, role, label="/importrole add_roles")
@@ -851,6 +839,16 @@ async def import_role(
         except discord.HTTPException as e:
             await interaction.followup.send(f"Failed to assign role: {e}", ephemeral=True)
             return
+
+    booster_roles = load_booster_roles()  # may have changed while we awaited
+    booster_roles[user.id] = role.id
+    save_booster_roles(booster_roles)
+
+    if not role.hoist:
+        try:
+            await discord_retry(role.edit, hoist=True, label="/importrole hoist")
+        except discord.errors.Forbidden:
+            print(f"Failed to hoist imported role {role.name}")
 
     await reorder_booster_roles(interaction.guild, booster_roles)
 

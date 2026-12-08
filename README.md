@@ -6,7 +6,7 @@ A Discord bot that enforces media-only channels, automatically creates threads f
 
 ### Media enforcement
 
-In configured channels, every message must contain either a file attachment or a URL. Messages that contain only text are deleted immediately and the author receives a temporary notification. This applies to both new messages and edits.
+In configured channels, every message must contain either a file attachment or a URL (forwarded messages count). Messages that contain only text are deleted immediately and the author receives a temporary notification. This applies to both new messages and edits.
 
 ### Thread creation
 
@@ -30,7 +30,7 @@ Server boosters can configure a personal role with a custom name and colour. Rol
 
 **`/role name:<name> color:<hex> user:<member>`** — Moderators can use the optional `user:` parameter to set or update a role on behalf of another member.
 
-**`/importrole user:<member> role:<role>`** — Moderators/admins can link an *existing* Discord role to a user, making it their managed booster role without creating a new one. Useful for migrating manually-created roles.
+**`/importrole user:<member> role:<role>`** — Moderators/admins can link an *existing* Discord role to a user, making it their managed booster role without creating a new one. The role must be below both your own highest role and the bot's. Useful for migrating manually-created roles.
 
 When a member stops boosting, their custom role is automatically removed from them but kept in the server. If they boost again and run `/role`, their existing role is reused and updated. The bot re-checks every hour, so lapsed boosters are caught even if the bot was offline when they stopped.
 
@@ -42,7 +42,7 @@ The first time each user posts in one of these channels, the bot replies with a 
 
 ### Activity tracking
 
-The bot records messages, reactions and voice channel time for every member, broken down by day and by channel. On startup it scans recent history so nothing is lost while it was offline.
+The bot records messages, reactions and voice channel time for every member, broken down by day and by channel. On startup it scans the messages posted while it was offline.
 
 | Command | Description |
 |---|---|
@@ -50,13 +50,13 @@ The bot records messages, reactions and voice channel time for every member, bro
 | `/left` | Members who have left, showing whether they left voluntarily, were kicked, or were banned |
 | `/stats user:<member> [days:<n>]` | Per-day and per-channel breakdown for one member (default 14 days, max 90) |
 | `/vcstats [user:<member>] [days:<n>]` | Voice channel time — server-wide totals, or one member's breakdown |
-| `/checkinactive [days:<n>]` | Run the inactivity check immediately instead of waiting for the daily pass |
+| `/checkinactive [days:<n>]` | Run the inactivity check immediately instead of waiting for the daily pass (`days` must be at least 7) |
 
 These are admin-only: available to anyone with `ADMIN_ROLE_ID` (or `MODERATOR_ROLE_ID` if that isn't set), plus server administrators. All responses are only visible to you.
 
 ### Inactivity role
 
-If `INACTIVE_ROLE_ID` is set, the bot checks once every 24 hours for members with no recorded activity in `INACTIVITY_DAYS` days and gives them the inactive role. Members holding any role in `IGNORED_ROLE_IDS` are skipped entirely.
+If `INACTIVE_ROLE_ID` is set, the bot checks once every 24 hours for members with no recorded activity in `INACTIVITY_DAYS` days and gives them the inactive role. Members holding any role in `IGNORED_ROLE_IDS` are skipped entirely. Rejoining the server and running `/imback` both count as activity, and time before tracking began is never held against anyone.
 
 Optionally, `REMOVE_ROLE_IDS_ON_INACTIVE` lists roles to strip when a member is tagged. Those roles are remembered and restored automatically when they come back.
 
@@ -66,11 +66,11 @@ Set `INACTIVE_CHANNEL_ID` to nominate a single channel that inactive members can
 
 ### VRChat group linking
 
-Links a Discord member to a VRChat account, so that leaving, being kicked, or being banned from Discord also removes them from your VRChat group.
+Links a Discord member to a VRChat account, so that leaving, being kicked, or being banned from Discord also removes them from your VRChat group. On startup and once a day, the bot also removes linked members who left while it was offline, and retries failed removals.
 
 **`/vrcjoin`** — Available to everyone. Run with no arguments for instructions on finding your VRChat profile link/ID.
 
-**`/vrcjoin profile:<link or usr_... ID>`** — Sends a VRChat group invite to the given account. The account isn't linked until the invite is **accepted in VRChat within 10 minutes** — accepting is what proves the Discord member actually owns that account. If it isn't accepted in time, the invite is dropped and they can try again. If the account is already a group member, there's nothing to accept, so it can only be linked by an admin.
+**`/vrcjoin profile:<link or usr_... ID>`** — Sends a VRChat group invite to the given account. The account isn't linked until the invite is **accepted in VRChat within 10 minutes** — accepting is what proves the Discord member actually owns that account. If it isn't accepted in time, the invite is cancelled and they can try again. If the account is already a group member, there's nothing to accept, so it can only be linked by an admin.
 
 **`/vrcunlink`** — Available to everyone. Removes your Discord↔VRChat link (and cancels a pending invite, if any). Leaving Discord afterward no longer removes you from the VRChat group — you stay in it if you'd already joined. It does not remove you from the group itself; leave the group in VRChat directly if that's what you want.
 
@@ -155,7 +155,7 @@ State is persisted to `./data` via a volume mount:
 - `voice_warned_users.json` — who has already seen the voice chat warning
 - `vrc_links.json` — confirmed and pending Discord-to-VRChat account links
 
-Back up `./data` before upgrading; deleting `activity.json` resets all activity history, deleting `booster_roles.json` orphans every custom booster role, and deleting `vrc_links.json` stops auto-removal from the VRChat group for everyone previously linked.
+Back up `./data` before upgrading; deleting `activity.json` resets all activity history (and pauses inactivity tagging until `INACTIVITY_DAYS` has passed again), deleting `booster_roles.json` orphans every custom booster role, and deleting `vrc_links.json` stops auto-removal from the VRChat group for everyone previously linked.
 
 Each path can be overridden if you need a different layout:
 
@@ -173,6 +173,8 @@ Python is managed with [uv](https://docs.astral.sh/uv/) (`pyproject.toml` + `uv.
 ```bash
 uv run bot.py
 ```
+
+Run the tests with `uv run python -m unittest -b`.
 
 uv creates `.venv` and installs the locked dependencies on first run. Use `uv add` / `uv remove` to change dependencies and commit the updated `uv.lock`; the Docker image installs from the same lockfile.
 

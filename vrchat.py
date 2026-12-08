@@ -15,7 +15,7 @@ import asyncio
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -25,6 +25,8 @@ import discord
 import pyotp
 from discord import app_commands
 
+from activity import is_admin, save_json
+
 VRC_USERNAME = os.environ.get("VRC_USERNAME", "")
 VRC_PASSWORD = os.environ.get("VRC_PASSWORD", "")
 VRC_TOTP_SECRET = os.environ.get("VRC_TOTP_SECRET", "")
@@ -32,8 +34,6 @@ VRC_GROUP_ID = os.environ.get("VRC_GROUP_ID", "")
 VRC_USER_AGENT = os.environ.get(
     "VRC_USER_AGENT", "VRCGangMediaBot/1.0 (set VRC_USER_AGENT to your own contact info)"
 )
-# Falls back to MODERATOR_ROLE_ID, same convention as activity.ADMIN_ROLE_ID.
-ADMIN_ROLE_ID = int(os.environ.get("ADMIN_ROLE_ID") or os.environ.get("MODERATOR_ROLE_ID") or "0")
 DB_PATH = Path(os.environ.get("VRC_LINKS_DB_FILE", "/app/data/vrc_links.json"))
 
 # Role granted to linked members whose VRChat profile publicly shows the 18+
@@ -59,6 +59,8 @@ POLL_INTERVAL_SECONDS = 20
 
 _client: discord.Client | None = None
 _session: aiohttp.ClientSession | None = None
+_guild_ids: list[int] = []
+_started = False
 _authed = False
 _auth_lock = asyncio.Lock()
 _db_lock = asyncio.Lock()
@@ -76,19 +78,7 @@ def load_links() -> dict:
 
 
 def save_links(db: dict):
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = DB_PATH.with_suffix(".tmp")
-    with open(tmp, "w") as f:
-        json.dump(db, f, indent=2)
-    tmp.replace(DB_PATH)
-
-
-def is_admin(interaction: discord.Interaction) -> bool:
-    if not isinstance(interaction.user, discord.Member):
-        return False
-    if interaction.user.guild_permissions.administrator:
-        return True
-    return bool(ADMIN_ROLE_ID) and any(role.id == ADMIN_ROLE_ID for role in interaction.user.roles)
+    save_json(DB_PATH, db)
 
 
 def parse_vrc_user_id(raw: str) -> str | None:
@@ -233,9 +223,17 @@ async def invite_to_group(user_id: str) -> tuple[bool, str]:
     return False, _error_message(status, data, text)
 
 
+async def cancel_invite(user_id: str):
+    status, data, text = await _request("DELETE", f"/groups/{VRC_GROUP_ID}/invites/{user_id}")
+    if status not in (200, 204, 404):
+        print(f"[vrchat] Failed to cancel invite for {user_id}: {_error_message(status, data, text)}")
+
+
 async def kick_from_group(user_id: str) -> tuple[bool, str]:
     status, data, text = await _request("DELETE", f"/groups/{VRC_GROUP_ID}/members/{user_id}")
-    if status in (200, 204):
+    if status == 404:  # not a member, but an unanswered invite would still let them in
+        await cancel_invite(user_id)
+    if status in (200, 204, 404):
         return True, ""
     return False, _error_message(status, data, text)
 
@@ -245,21 +243,40 @@ async def kick_from_group(user_id: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 async def _poll_invite_acceptance(
-    interaction: discord.Interaction, discord_id: int, vrc_id: str, display_name: str
+    interaction: discord.Interaction | None, discord_id: int, pending: dict
 ):
-    try:
-        elapsed = 0
-        while elapsed < INVITE_TIMEOUT_SECONDS:
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
-            elapsed += POLL_INTERVAL_SECONDS
+    """Link the account once its invite is accepted, or cancel the invite after
+    INVITE_TIMEOUT_SECONDS. `interaction` is None when resumed after a restart."""
+    vrc_id = pending["vrc_user_id"]
+    display_name = pending["vrc_display_name"]
+    deadline = datetime.fromisoformat(pending["invited_at"]) + timedelta(seconds=INVITE_TIMEOUT_SECONDS)
 
-            if await is_group_member(vrc_id):
-                async with _db_lock:
-                    db = load_links()
-                    pending = db["pending"].get(str(discord_id))
-                    if not pending or pending["vrc_user_id"] != vrc_id:
-                        return  # superseded by a newer /vrcjoin or admin link
-                    del db["pending"][str(discord_id)]
+    async def notify(text: str):
+        if interaction is not None:
+            try:
+                await interaction.followup.send(text, ephemeral=True)
+            except discord.HTTPException:
+                pass
+
+    while True:
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+        expired = datetime.now(timezone.utc) >= deadline
+        try:
+            accepted = await is_group_member(vrc_id)
+        except Exception as e:
+            print(f"[vrchat] Error checking invite for discord user {discord_id}: {e!r}")
+            accepted = False
+
+        new_link = None
+        async with _db_lock:
+            db = load_links()
+            # False once superseded by a newer /vrcjoin, an admin link, /vrcunlink or leaving
+            current = db["pending"].get(str(discord_id)) == pending
+            if current and not accepted and not expired:
+                continue
+            if current:
+                del db["pending"][str(discord_id)]
+                if accepted:
                     new_link = {
                         "vrc_user_id": vrc_id,
                         "vrc_display_name": display_name,
@@ -267,38 +284,35 @@ async def _poll_invite_acceptance(
                         "linked_by": "self",
                     }
                     db["links"][str(discord_id)] = new_link
-                    save_links(db)
-                if VRC_ADULT_ROLE_ID is not None:
-                    try:
-                        await _sync_one_adult_role(discord_id, new_link)
-                    except Exception as e:
-                        print(f"[vrchat] Error syncing 18+ role after link for {discord_id}: {e!r}")
-                try:
-                    await interaction.followup.send(
-                        f"✅ Linked to **{display_name}**! You'll be removed from the VRChat "
-                        f"group automatically if you leave or are banned from this server.",
-                        ephemeral=True,
-                    )
-                except discord.HTTPException:
-                    pass
-                return
-
-        async with _db_lock:
-            db = load_links()
-            pending = db["pending"].get(str(discord_id))
-            if pending and pending["vrc_user_id"] == vrc_id:
-                del db["pending"][str(discord_id)]
                 save_links(db)
-        try:
-            await interaction.followup.send(
-                f"⌛ You didn't accept the invite to **{display_name}** within 10 minutes. "
-                f"Run `/vrcjoin` again if you'd still like to join.",
-                ephemeral=True,
+            in_use = any(
+                entry["vrc_user_id"] == vrc_id
+                for entry in (*db["links"].values(), *db["pending"].values())
             )
-        except discord.HTTPException:
-            pass
-    except Exception as e:
-        print(f"[vrchat] Error polling invite acceptance for discord user {discord_id}: {e!r}")
+        break
+
+    if new_link:
+        if VRC_ADULT_ROLE_ID is not None:
+            try:
+                await _sync_one_adult_role(discord_id, new_link)
+            except Exception as e:
+                print(f"[vrchat] Error syncing 18+ role after link for {discord_id}: {e!r}")
+        await notify(
+            f"✅ Linked to **{display_name}**! You'll be removed from the VRChat "
+            f"group automatically if you leave or are banned from this server."
+        )
+        return
+
+    if not in_use:
+        try:
+            await cancel_invite(vrc_id)
+        except Exception as e:
+            print(f"[vrchat] Error cancelling invite for {vrc_id}: {e!r}")
+    if current:
+        await notify(
+            f"⌛ You didn't accept the invite to **{display_name}** within 10 minutes. "
+            f"Run `/vrcjoin` again if you'd still like to join."
+        )
 
 
 @app_commands.command(
@@ -367,16 +381,17 @@ async def vrcjoin_command(interaction: discord.Interaction, profile: Optional[st
         await interaction.followup.send(f"Couldn't send a group invite to **{display_name}**: {err}", ephemeral=True)
         return
 
+    pending = {
+        "vrc_user_id": vrc_id,
+        "vrc_display_name": display_name,
+        "invited_at": datetime.now(timezone.utc).isoformat(),
+    }
     async with _db_lock:
         db = load_links()
-        db["pending"][str(discord_id)] = {
-            "vrc_user_id": vrc_id,
-            "vrc_display_name": display_name,
-            "invited_at": datetime.now(timezone.utc).isoformat(),
-        }
+        db["pending"][str(discord_id)] = pending
         save_links(db)
 
-    asyncio.create_task(_poll_invite_acceptance(interaction, discord_id, vrc_id, display_name))
+    asyncio.create_task(_poll_invite_acceptance(interaction, discord_id, pending))
 
     await interaction.followup.send(
         f"Invite sent to **{display_name}**! Accept it in VRChat within 10 minutes to finish linking "
@@ -595,23 +610,95 @@ async def checkadult_command(interaction: discord.Interaction):
 
 
 # ---------------------------------------------------------------------------
+# Removing people who left Discord
+# ---------------------------------------------------------------------------
+
+async def _kick_and_unlink(discord_id: int, link: dict):
+    """Remove a departed member from the group. The link is dropped only once that
+    worked, so departed_loop can retry a failure."""
+    vrc_id = link["vrc_user_id"]
+    shared = any(
+        uid != str(discord_id) and other["vrc_user_id"] == vrc_id
+        for uid, other in load_links()["links"].items()
+    )
+    if not shared:  # otherwise another Discord account, e.g. their new one, still uses it
+        try:
+            ok, err = await kick_from_group(vrc_id)
+        except (aiohttp.ClientError, TimeoutError) as e:
+            ok, err = False, repr(e)
+        if not ok:
+            print(f"[vrchat] Failed to remove {vrc_id} (discord {discord_id}) from VRChat group, will retry: {err}")
+            return
+        print(f"[vrchat] Removed {vrc_id} (discord {discord_id}) from VRChat group — left Discord.")
+
+    async with _db_lock:
+        db = load_links()
+        if db["links"].get(str(discord_id), {}).get("vrc_user_id") == vrc_id:
+            del db["links"][str(discord_id)]
+            save_links(db)
+
+
+async def _has_left_discord(discord_id: int) -> bool:
+    """True only if Discord itself confirms they're in none of the monitored guilds."""
+    guilds = [_client.get_guild(guild_id) for guild_id in _guild_ids]
+    if not guilds or None in guilds:
+        return False  # can't see every guild, so prove nothing
+    for guild in guilds:
+        if guild.get_member(discord_id):
+            return False
+        try:
+            await guild.fetch_member(discord_id)
+            return False
+        except discord.HTTPException as e:
+            if e.code not in (10007, 10013):  # Unknown Member, Unknown User
+                return False
+    return True
+
+
+async def remove_departed_members():
+    for discord_id_str, link in load_links()["links"].items():
+        if await _has_left_discord(int(discord_id_str)):
+            await _kick_and_unlink(int(discord_id_str), link)
+            await asyncio.sleep(ADULT_CHECK_DELAY_SECONDS)
+
+
+async def departed_loop():
+    """On startup and then daily, catch leaves missed while offline and failed kicks."""
+    while not _client.is_closed():
+        try:
+            await remove_departed_members()
+        except Exception as e:
+            print(f"[vrchat] Error in departed_loop: {e!r}")
+        await asyncio.sleep(86400)
+
+
+# ---------------------------------------------------------------------------
 # Event handlers — called by bot.py
 # ---------------------------------------------------------------------------
 
 async def on_ready():
+    global _started
+    if _started:  # on_ready fires again after some reconnects
+        return
+    _started = True
+
     if not CONFIGURED:
         print(
             "[vrchat] Not configured (VRC_USERNAME/VRC_PASSWORD/VRC_TOTP_SECRET/VRC_GROUP_ID) — "
             "VRChat linking disabled."
         )
         return
+
+    asyncio.create_task(departed_loop())
+    if VRC_ADULT_ROLE_ID is not None:
+        asyncio.create_task(adult_role_loop())
+    for discord_id, pending in load_links()["pending"].items():
+        asyncio.create_task(_poll_invite_acceptance(None, int(discord_id), pending))
+
     if await _ensure_authed():
         print("[vrchat] Ready — logged into VRChat.")
     else:
-        print("[vrchat] Failed to log into VRChat on startup; will retry on first command.")
-
-    if VRC_ADULT_ROLE_ID is not None:
-        asyncio.create_task(adult_role_loop())
+        print("[vrchat] Failed to log into VRChat on startup; will retry on next use.")
 
 
 async def handle_member_remove(member: discord.Member):
@@ -620,20 +707,14 @@ async def handle_member_remove(member: discord.Member):
     if not CONFIGURED:
         return
 
-    link = None
     async with _db_lock:
         db = load_links()
-        link = db["links"].pop(str(member.id), None)
-        had_pending = db["pending"].pop(str(member.id), None) is not None
-        if link or had_pending:
-            save_links(db)
+        link = db["links"].get(str(member.id))
+        if db["pending"].pop(str(member.id), None) is not None:
+            save_links(db)  # the invite's poll task notices and cancels it
 
     if link:
-        ok, err = await kick_from_group(link["vrc_user_id"])
-        if ok:
-            print(f"[vrchat] Removed {member} ({member.id}) from VRChat group — left Discord.")
-        else:
-            print(f"[vrchat] Failed to remove {member} ({member.id}) from VRChat group: {err}")
+        await _kick_and_unlink(member.id, link)
 
 
 # ---------------------------------------------------------------------------
@@ -643,10 +724,11 @@ async def handle_member_remove(member: discord.Member):
 COMMANDS = [vrcjoin_command, vrcunlink_command, vrclinkadmin_command, checkadult_command]
 
 
-def setup(client: discord.Client):
+def setup(client: discord.Client, guild_ids):
     """Attach the VRChat slash commands to `client`'s command tree."""
-    global _client
+    global _client, _guild_ids
     _client = client
+    _guild_ids = list(guild_ids)
     for command in COMMANDS:
         client.tree.add_command(command)
     print(f"[vrchat] Registered {len(COMMANDS)} command(s); db at {DB_PATH}; configured={CONFIGURED}")

@@ -17,7 +17,7 @@ from openai import OpenAI
 
 def get_image_title(image_source: str) -> str:
     """Get a short title (5 words or less) for an image."""
-    client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+    client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], timeout=15)
 
     if image_source.startswith(("http://", "https://")):
         image_content = {

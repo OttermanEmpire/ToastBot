@@ -41,11 +41,11 @@ STATUS_MESSAGE_TEXT = (
 
 # user_id -> (channel_id, join_time)
 _vc_join_times: dict[int, tuple[int, datetime]] = {}
-_status_message_id: int | None = None
 _pending_bans: set[int] = set()
 
 _client: discord.Client | None = None
 _started = False
+_newest_recorded = ""  # newest message timestamp in the db when the process started
 
 
 # ---------------------------------------------------------------------------
@@ -62,12 +62,17 @@ def load_db() -> dict:
     return {}
 
 
+def save_json(path: str | Path, data):
+    """Write via a temp file, so a crash mid-write can't corrupt the real one."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
 def save_db(db: dict):
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = DB_PATH.with_suffix(".tmp")
-    with open(tmp, "w") as f:
-        json.dump(db, f, indent=2)
-    tmp.replace(DB_PATH)
+    save_json(DB_PATH, db)
 
 
 def format_duration(seconds: int) -> str:
@@ -90,33 +95,18 @@ def _ensure_user(db: dict, user_id: int) -> dict:
     return record
 
 
-def record_message(db: dict, user_id: int, channel_id: int, timestamp: datetime) -> bool:
+def record_activity(db: dict, kind: str, user_id: int, channel_id: int, timestamp: datetime) -> bool:
+    """`kind` is "message" or "reaction"."""
     if user_id in EXCLUDED_USER_IDS:
         return False
     record = _ensure_user(db, user_id)
     cid = str(channel_id)
     day = timestamp.date().isoformat()
-    day_data = record["messages"].setdefault(day, {})
+    day_data = record[f"{kind}s"].setdefault(day, {})
     day_data[cid] = day_data.get(cid, 0) + 1
     ts = timestamp.isoformat()
-    if record.get("last_message", "") < ts:
-        record["last_message"] = ts
-    record.pop("left_at", None)
-    record.pop("leave_reason", None)
-    return True
-
-
-def record_reaction(db: dict, user_id: int, channel_id: int, timestamp: datetime) -> bool:
-    if user_id in EXCLUDED_USER_IDS:
-        return False
-    record = _ensure_user(db, user_id)
-    cid = str(channel_id)
-    day = timestamp.date().isoformat()
-    day_data = record["reactions"].setdefault(day, {})
-    day_data[cid] = day_data.get(cid, 0) + 1
-    ts = timestamp.isoformat()
-    if record.get("last_reaction", "") < ts:
-        record["last_reaction"] = ts
+    if record.get(f"last_{kind}", "") < ts:
+        record[f"last_{kind}"] = ts
     record.pop("left_at", None)
     record.pop("leave_reason", None)
     return True
@@ -137,8 +127,22 @@ def _overall_last_seen(data: dict) -> str:
         data.get("last_message", ""),
         data.get("last_reaction", ""),
         data.get("last_voice", ""),
-        data.get("last_seen", ""),  # compat with old records
+        data.get("last_seen", ""),  # set by /imback, on leaving, and in old records
     )
+
+
+def _tracking_start(db: dict) -> datetime:
+    """Start of the earliest recorded day. Silence before it proves nothing, so a
+    lost db file can't make every quiet member look inactive."""
+    days = [
+        day
+        for uid, data in db.items() if uid != META_KEY
+        for stat in ("messages", "reactions", "voice")
+        for day in data.get(stat, {})
+    ]
+    if not days:
+        return datetime.now(timezone.utc)
+    return datetime.fromisoformat(min(days)).replace(tzinfo=timezone.utc)
 
 
 def record_leave(db: dict, member: discord.Member, reason: str) -> bool:
@@ -326,7 +330,7 @@ def build_left_embed(entries: list, page: int) -> discord.Embed:
     lines = []
     for i, (uid, data) in enumerate(page_entries, start=start + 1):
         left_unix = int(datetime.fromisoformat(data["left_at"]).timestamp())
-        last_str = data.get("last_seen") or _overall_last_seen(data)
+        last_str = _overall_last_seen(data)
         last_unix = int(datetime.fromisoformat(last_str).timestamp()) if last_str else left_unix
         name = data.get("display_name", f"Unknown ({uid})")
         emoji = LEAVE_EMOJI.get(data.get("leave_reason", "left"), "🚪")
@@ -528,8 +532,12 @@ async def catch_up():
     Findings are buffered and applied in one load→mutate→save so the long scan
     can't clobber writes made by live events in the meantime.
     """
-    print(f"[activity] Starting catch-up scan for the last {CATCHUP_HOURS} hours...")
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=CATCHUP_HOURS)
+    started_at = datetime.now(timezone.utc)
+    cutoff = started_at - timedelta(hours=CATCHUP_HOURS)
+    # Anything up to the newest message known at process start was already counted.
+    if _newest_recorded:
+        cutoff = max(cutoff, datetime.fromisoformat(_newest_recorded))
+    print(f"[activity] Starting catch-up scan from {cutoff:%Y-%m-%d %H:%M} UTC...")
     messages: list[tuple[int, int, datetime]] = []
     reactions: list[tuple[int, int, datetime]] = []
     in_voice: list[tuple[int, int]] = []
@@ -537,7 +545,7 @@ async def catch_up():
     for guild in _client.guilds:
         for channel in guild.text_channels:
             try:
-                async for message in channel.history(after=cutoff, limit=None):
+                async for message in channel.history(after=cutoff, before=started_at, limit=None):
                     if message.author.bot or message.author.id in EXCLUDED_USER_IDS:
                         continue
                     messages.append((message.author.id, channel.id, message.created_at))
@@ -563,9 +571,9 @@ async def catch_up():
     changed = False
 
     for user_id, channel_id, ts in messages:
-        changed = record_message(db, user_id, channel_id, ts) or changed
+        changed = record_activity(db, "message", user_id, channel_id, ts) or changed
     for user_id, channel_id, ts in reactions:
-        changed = record_reaction(db, user_id, channel_id, ts) or changed
+        changed = record_activity(db, "reaction", user_id, channel_id, ts) or changed
     for user_id, channel_id in in_voice:
         _vc_join_times[user_id] = (channel_id, now)
         record = _ensure_user(db, user_id)
@@ -623,7 +631,7 @@ async def mark_inactive_members(threshold_days: int | None = None) -> list[disco
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=threshold_days)
     tagged: list[discord.Member] = []
-    stripped: dict[int, list[int]] = {}
+    tracking_start = _tracking_start(db)
 
     for guild in _client.guilds:
         role = guild.get_role(INACTIVE_ROLE_ID)
@@ -641,7 +649,9 @@ async def mark_inactive_members(threshold_days: int | None = None) -> list[disco
 
             data = db.get(str(member.id), {})
             last_str = _overall_last_seen(data)
-            last_active = datetime.fromisoformat(last_str) if last_str else (member.joined_at or now)
+            last_active = max(member.joined_at or now, tracking_start)
+            if last_str:
+                last_active = max(last_active, datetime.fromisoformat(last_str))
             if last_active <= cutoff:
                 try:
                     await member.add_roles(role, reason=f"No activity for {threshold_days}+ days")
@@ -655,19 +665,17 @@ async def mark_inactive_members(threshold_days: int | None = None) -> list[disco
 
                 to_strip = [r for r in member.roles if r.id in REMOVE_ROLE_IDS_ON_INACTIVE]
                 if to_strip:
+                    # Saved before removing, so a restart can't lose the list.
+                    db = load_db()
+                    _ensure_user(db, member.id)["stripped_role_ids"] = [r.id for r in to_strip]
+                    save_db(db)
                     try:
                         await member.remove_roles(*to_strip, reason="Marked inactive")
-                        stripped[member.id] = [r.id for r in to_strip]
                     except discord.Forbidden:
                         print(f"[activity] Missing permission to remove roles from {member}.")
                     except discord.HTTPException as e:
                         print(f"[activity] Failed to remove roles from {member}: {e}")
 
-    if stripped:
-        db = load_db()
-        for user_id, role_ids in stripped.items():
-            _ensure_user(db, user_id)["stripped_role_ids"] = role_ids
-        save_db(db)
     return tagged
 
 
@@ -692,8 +700,8 @@ async def inactive_role_loop():
 # ---------------------------------------------------------------------------
 
 @app_commands.command(name="checkinactive", description="Manually run the inactivity check now (admin only)")
-@app_commands.describe(days="Override the inactivity threshold in days for this run only (optional)")
-async def checkinactive_command(interaction: discord.Interaction, days: Optional[int] = None):
+@app_commands.describe(days="Override the inactivity threshold in days for this run only (minimum 7)")
+async def checkinactive_command(interaction: discord.Interaction, days: Optional[app_commands.Range[int, 7]] = None):
     if not is_admin(interaction):
         await interaction.response.send_message("You don't have permission to use this command.", ephemeral=True)
         return
@@ -727,7 +735,6 @@ def build_status_embed() -> discord.Embed:
 
 async def ensure_status_message():
     """Make sure the pinned-style status message exists in INACTIVE_CHANNEL_ID, recreating it if missing."""
-    global _status_message_id
     if INACTIVE_CHANNEL_ID is None:
         return
 
@@ -754,8 +761,6 @@ async def ensure_status_message():
         db.setdefault(META_KEY, {})["inactive_status_message_id"] = message.id
         save_db(db)
 
-    _status_message_id = message.id
-
 
 @app_commands.command(name="imback", description="Remove the inactive role and regain full access")
 async def imback_command(interaction: discord.Interaction):
@@ -768,31 +773,43 @@ async def imback_command(interaction: discord.Interaction):
         await interaction.response.send_message("You don't currently have the inactive role.", ephemeral=True)
         return
 
+    await interaction.response.defer(ephemeral=True)
+
+    # Roles go back before the inactive role comes off: if Discord errors, the
+    # member still has the inactive role and can simply run /imback again.
+    uid = str(interaction.user.id)
+    stripped_ids = load_db().get(uid, {}).get("stripped_role_ids", [])
+    to_restore = [r for r in map(interaction.guild.get_role, stripped_ids) if r is not None]
+    restored = True
+    suffix = ""
+    if to_restore:
+        try:
+            await interaction.user.add_roles(*to_restore, reason="Restored on /imback")
+            suffix = f" Restored: {', '.join(r.name for r in to_restore)}."
+        except discord.Forbidden:
+            # Retrying won't help, so let them back in and keep the saved list.
+            print(f"[activity] Missing permission to restore roles {stripped_ids} for {interaction.user}.")
+            restored = False
+            suffix = " I couldn't restore all your old roles, so please ask a moderator."
+        except discord.HTTPException as e:
+            print(f"[activity] Failed to restore roles for {interaction.user}: {e}")
+            await interaction.followup.send("Discord had a problem. Please run /imback again.", ephemeral=True)
+            return
+
     try:
         await interaction.user.remove_roles(role, reason="Used /imback")
     except discord.Forbidden:
-        await interaction.response.send_message("I don't have permission to remove that role.", ephemeral=True)
+        await interaction.followup.send("I don't have permission to remove that role.", ephemeral=True)
         return
 
     db = load_db()
-    record = db.get(str(interaction.user.id), {})
-    stripped_ids = record.pop("stripped_role_ids", None)
-    restored_names = []
-    if stripped_ids:
-        save_db(db)
-        to_restore = [interaction.guild.get_role(rid) for rid in stripped_ids]
-        to_restore = [r for r in to_restore if r is not None]
-        if to_restore:
-            try:
-                await interaction.user.add_roles(*to_restore, reason="Restored on /imback")
-                restored_names = [r.name for r in to_restore]
-            except discord.Forbidden:
-                print(f"[activity] Missing permission to restore roles for {interaction.user}.")
-            except discord.HTTPException as e:
-                print(f"[activity] Failed to restore roles for {interaction.user}: {e}")
+    record = _ensure_user(db, interaction.user.id)
+    record["last_seen"] = datetime.now(timezone.utc).isoformat()
+    if restored:
+        record.pop("stripped_role_ids", None)
+    save_db(db)
 
-    suffix = f" Restored: {', '.join(restored_names)}." if restored_names else ""
-    await interaction.response.send_message(f"Welcome back! You now have full access again.{suffix}", ephemeral=True)
+    await interaction.followup.send(f"Welcome back! You now have full access again.{suffix}", ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
@@ -806,9 +823,12 @@ async def on_ready():
         return
     _started = True
     await catch_up()
-    await ensure_status_message()
     asyncio.create_task(reconcile_vc_loop())
     asyncio.create_task(inactive_role_loop())
+    try:
+        await ensure_status_message()
+    except discord.HTTPException as e:
+        print(f"[activity] Could not post the inactive status message: {e}")
 
 
 async def handle_message(message: discord.Message) -> bool:
@@ -818,7 +838,7 @@ async def handle_message(message: discord.Message) -> bool:
     caller should stop processing it.
     """
     if INACTIVE_CHANNEL_ID is not None and message.channel.id == INACTIVE_CHANNEL_ID:
-        if not message.author.bot and message.id != _status_message_id:
+        if not message.author.bot:
             try:
                 await message.delete()
             except discord.HTTPException:
@@ -829,7 +849,7 @@ async def handle_message(message: discord.Message) -> bool:
         return False
 
     db = load_db()
-    if record_message(db, message.author.id, message.channel.id, message.created_at):
+    if record_activity(db, "message", message.author.id, message.channel.id, message.created_at):
         save_db(db)
     return False
 
@@ -843,7 +863,7 @@ async def handle_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if member and member.bot:
         return
     db = load_db()
-    if record_reaction(db, payload.user_id, payload.channel_id, datetime.now(timezone.utc)):
+    if record_activity(db, "reaction", payload.user_id, payload.channel_id, datetime.now(timezone.utc)):
         save_db(db)
 
 
@@ -866,7 +886,7 @@ async def handle_member_remove(member: discord.Member):
                 if entry.target.id == member.id and age < 10:
                     reason = "kicked"
                     break
-        except discord.Forbidden:
+        except discord.HTTPException:
             pass
 
     _vc_join_times.pop(member.id, None)
@@ -925,8 +945,10 @@ COMMANDS = [
 
 def setup(client: discord.Client):
     """Attach the activity slash commands to `client`'s command tree."""
-    global _client
+    global _client, _newest_recorded
     _client = client
+    # Read before connecting, as live messages would move it past the offline gap.
+    _newest_recorded = max((data.get("last_message", "") for data in load_db().values()), default="")
     for command in COMMANDS:
         client.tree.add_command(command)
     print(f"[activity] Registered {len(COMMANDS)} command(s); db at {DB_PATH}")

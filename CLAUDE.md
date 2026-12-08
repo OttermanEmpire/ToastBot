@@ -8,15 +8,18 @@ A single-process Discord bot (discord.py) for one server, deployed via Docker Co
 
 ## Commands
 
-There is no test suite or linter. Dependencies are managed with uv (`pyproject.toml` + `uv.lock`); the `Dockerfile` installs them with `uv sync --locked`. Use `uv add` / `uv remove` to change them.
+There is no linter configured. Dependencies are managed with uv (`pyproject.toml` + `uv.lock`); the `Dockerfile` installs them with `uv sync --locked`. Use `uv add` / `uv remove` to change them.
 
 ```bash
+# Tests (Discord, VRChat and OpenAI are all faked; -b hides the bot's own prints)
+uv run python -m unittest -b
+
 # Run
 docker compose up -d --build
 docker compose logs -f
 
 # Syntax check (no dependencies needed)
-python -m py_compile bot.py activity.py describe.py
+python -m py_compile bot.py activity.py describe.py vrchat.py
 
 # Import smoke test — catches bad command decorators, duplicate command names,
 # and import-time config errors. uv installs the dependencies on first run.
@@ -27,7 +30,7 @@ DISCORD_TOKEN=x OPENAI_API_KEY=x MONITORED_GUILDS='{"1":[2]}' \
 OPENAI_API_KEY=... uv run describe.py <image_url_or_path>
 ```
 
-For behavioural checks, stub `discord.Message` / `discord.Member` with `types.SimpleNamespace` and call the `activity.handle_*` coroutines directly under `asyncio.run` — they take plain objects and need no gateway connection. Point `ACTIVITY_DB_FILE` at a temp path first.
+New behaviour gets a test in `test_bot.py`. Stub `discord.Message` / `discord.Member` with `types.SimpleNamespace` and call the `activity.handle_*` coroutines directly under `asyncio.run` — they take plain objects and need no gateway connection. Point `ACTIVITY_DB_FILE` at a temp path first.
 
 ## Architecture
 
@@ -51,7 +54,9 @@ Three JSON files under `/app/data` (mounted from `./data`): `activity.json`, `bo
 
 Every read-modify-write of the activity DB is `load_db()` → mutate → `save_db()`. **There must be no `await` between the load and the save** — asyncio won't interleave an awaitless block, but any suspension point lets a concurrent event handler's write get clobbered by the stale snapshot.
 
-Long-running operations (`catch_up`, `mark_inactive_members`) therefore buffer their findings in local lists/dicts during the awaiting phase and apply them all in one awaitless critical section at the end. Preserve that shape when editing them.
+`catch_up` therefore buffers its findings during the awaiting phase and applies them all in one awaitless critical section at the end. `mark_inactive_members` instead saves each member's `stripped_role_ids` in its own awaitless block *before* removing the roles, so a restart mid-pass can't lose them. Preserve both shapes.
+
+The same rule applies to `booster_roles.json`: reload it after awaiting Discord, just before saving. All JSON files are written through `activity.save_json` (temp file, then replace).
 
 ### Configuration
 
@@ -66,9 +71,9 @@ Booster roles (`bot.py`, keyed in `booster_roles.json`) and the inactivity role 
 ## Gotchas
 
 - **New `.py` files need a `Dockerfile` `COPY` line.** Only the listed files are copied into the image; a missing one fails at container start, not build.
-- `get_image_title` is a **synchronous** OpenAI call made from inside the async `on_raw_reaction_add` handler. It blocks the event loop for the duration of the request.
+- `get_image_title` is a **synchronous** OpenAI call. Only call it through `asyncio.to_thread`, or it blocks the event loop.
 - A thread created via `Message.create_thread()` shares its ID with the source message. `on_raw_message_delete` relies on this to `fetch_channel(payload.message_id)` — scanning `active_threads()` instead would miss auto-archived threads.
 - Use `on_raw_*` events, not their cached equivalents. Reactions on messages predating the last restart aren't in the message cache and are silently dropped by `on_reaction_add`.
 - `VOICE_TEXT_CHANNELS` holds **voice channel** IDs (Discord's built-in "Open Chat" sidebar), not separate text channels.
-- `catch_up` re-counts messages already recorded live, so restarting within `CATCHUP_HOURS` inflates message/reaction totals. Last-seen timestamps and inactivity tagging are unaffected.
+- `catch_up` scans from the newest message in the DB, read in `activity.setup()` before connecting. Reading it later would let a live message hide the offline gap. Reactions added while offline to messages older than that are not counted.
 - `README.md` and the comments in `docker-compose.yaml` both document the full env var set. Update both when adding config.
